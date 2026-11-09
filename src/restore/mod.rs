@@ -26,9 +26,7 @@ pub fn restore_session(snapshot: &SessionSnapshot) -> Result<(), Box<dyn Error>>
         .map(|c| c.address.clone())
         .collect();
 
-    let original_workspace_id = ipc::get_active_workspace()
-        .map(|ws| ws.id)
-        .unwrap_or(1);
+    let original_workspace_id = ipc::get_active_workspace().map(|ws| ws.id).unwrap_or(1);
 
     // saved (old) address -> current real address of the restored window.
     let mut addr_map: HashMap<String, String> = HashMap::new();
@@ -37,10 +35,7 @@ pub fn restore_session(snapshot: &SessionSnapshot) -> Result<(), Box<dyn Error>>
     println!("Phase 1: relocating already-open windows...");
     let mut missing: Vec<&HyprClient> = Vec::new();
     for saved in &snapshot.clients {
-        if let Some(index) = available_clients
-            .iter()
-            .position(|c| launched_window_matches(c, saved))
-        {
+        if let Some(index) = best_match(&available_clients, saved) {
             let current = available_clients.remove(index);
             println!(
                 "   ↪ Moving {} → {}",
@@ -184,11 +179,7 @@ fn browser_binary(saved: &HyprClient) -> Option<String> {
             return Some(bin.to_string());
         }
     }
-    saved
-        .exe_path
-        .as_ref()
-        .filter(|p| !p.is_empty())
-        .cloned()
+    saved.exe_path.as_ref().filter(|p| !p.is_empty()).cloned()
 }
 
 /// Class-based command heuristic, used only when no real command is recorded.
@@ -239,7 +230,12 @@ fn position_launched(
             }
             if let Some(pos) = pending
                 .iter()
-                .position(|saved| launched_window_matches(client, saved))
+                .position(|saved| class_matches(client, saved))
+                .or_else(|| {
+                    pending
+                        .iter()
+                        .position(|saved| launched_window_matches(client, saved))
+                })
             {
                 let saved = pending.remove(pos);
                 println!("   ✓ Positioned {}", client.class);
@@ -328,7 +324,10 @@ fn restore_groups(snapshot: &SessionSnapshot, addr_map: &HashMap<String, String>
             .collect();
         let label = group[0].class.clone();
         if members.len() < 2 {
-            eprintln!("   ⚠️ Group ({}) has fewer than 2 live members; skipping", label);
+            eprintln!(
+                "   ⚠️ Group ({}) has fewer than 2 live members; skipping",
+                label
+            );
             continue;
         }
         let dest = workspace_target(&group[0].workspace);
@@ -385,7 +384,10 @@ fn rebuild_group(members: &[String], temp_ws: i32, dest: &str) -> Result<(), Box
     // 1. Move the leader to the temp workspace, dissolve any prior group, and
     //    make it a fresh group of one.
     ipc::move_window_to_workspace_target(lead, &temp)?;
-    wait_until(|| client_ws(lead).as_deref() == Some(&temp), Duration::from_secs(3));
+    wait_until(
+        || client_ws(lead).as_deref() == Some(&temp),
+        Duration::from_secs(3),
+    );
     dissolve_group(lead)?;
     ipc::focus_window(lead)?;
     if grouped_count(lead) == 0 {
@@ -480,6 +482,20 @@ fn wait_until<F: Fn() -> bool>(cond: F, timeout: Duration) {
 }
 
 fn launched_window_matches(current: &HyprClient, saved: &HyprClient) -> bool {
+    class_matches(current, saved) || command_matches(current, saved)
+}
+
+/// Index of the live window that best matches `saved`: a class match first,
+/// else a command match. The class match comes first so that a command match
+/// cannot take a window that another saved entry matches by class.
+fn best_match(clients: &[HyprClient], saved: &HyprClient) -> Option<usize> {
+    clients
+        .iter()
+        .position(|c| class_matches(c, saved))
+        .or_else(|| clients.iter().position(|c| command_matches(c, saved)))
+}
+
+fn class_matches(current: &HyprClient, saved: &HyprClient) -> bool {
     if let (Some(current_path), Some(saved_path)) = (&current.exe_path, &saved.exe_path) {
         if current_path == saved_path {
             return true;
@@ -498,6 +514,20 @@ fn launched_window_matches(current: &HyprClient, saved: &HyprClient) -> bool {
                 || current_initial_class == saved_initial_class))
 }
 
+/// Match on the full captured argv. An app can change its window class between
+/// versions (VS Code went from `code` to `com.microsoft.VSCode`), but its
+/// command stays the same. PWAs are excluded: all the PWAs of one browser
+/// share the browser process, and so they share one command.
+fn command_matches(current: &HyprClient, saved: &HyprClient) -> bool {
+    if parse_pwa_class(&current.class).is_some() || parse_pwa_class(&saved.class).is_some() {
+        return false;
+    }
+    match (&current.command, &saved.command) {
+        (Some(current_cmd), Some(saved_cmd)) => !saved_cmd.is_empty() && current_cmd == saved_cmd,
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -509,7 +539,10 @@ mod tests {
             address: "0x1".into(),
             at: [0, 0],
             size: [1, 1],
-            workspace: HyprWorkspaceRef { id: 1, name: "1".into() },
+            workspace: HyprWorkspaceRef {
+                id: 1,
+                name: "1".into(),
+            },
             class: class.into(),
             title: String::new(),
             initial_class: class.into(),
@@ -596,5 +629,36 @@ mod tests {
                 &format!("--app-id={}", APP),
             ]
         );
+    }
+    #[test]
+    fn renamed_class_matches_by_command() {
+        let saved = client("code", Some(vec!["/usr/share/code/code"]));
+        let live = client("com.microsoft.VSCode", Some(vec!["/usr/share/code/code"]));
+        assert!(launched_window_matches(&live, &saved));
+    }
+
+    #[test]
+    fn different_command_and_class_do_not_match() {
+        let saved = client("code", Some(vec!["/usr/share/code/code"]));
+        let live = client("spotify", Some(vec!["/app/extra/share/spotify/spotify"]));
+        assert!(!launched_window_matches(&live, &saved));
+    }
+
+    #[test]
+    fn pwa_does_not_match_browser_by_command() {
+        let saved = client("msedge", Some(vec!["/opt/microsoft/msedge/msedge"]));
+        let live = client(
+            &format!("msedge-{}-Default", APP),
+            Some(vec!["/opt/microsoft/msedge/msedge"]),
+        );
+        assert!(!launched_window_matches(&live, &saved));
+    }
+
+    #[test]
+    fn best_match_prefers_class_over_command() {
+        let saved = client("code", Some(vec!["/usr/bin/electron"]));
+        let other = client("obsidian", Some(vec!["/usr/bin/electron"]));
+        let code = client("code", Some(vec!["/usr/share/code/code"]));
+        assert_eq!(best_match(&[other, code], &saved), Some(1));
     }
 }
