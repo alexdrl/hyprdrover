@@ -98,6 +98,25 @@ To restore a specific session file by path:
 hyprdrover --load ~/.config/hyprdrover/sessions/session_YYYY-MM-DD_HH-MM-SS.json
 ```
 
+#### How a restore is applied
+
+With Hyprland's Lua config, the whole restore runs as one Lua script inside the
+compositor (`hyprctl eval`): windows are moved, floated, resized and regrouped
+in a single pass, without switching the visible workspace or moving the focus.
+Missing apps are launched with exec rules so they open on their workspace, and
+are placed as soon as Hyprland reports the new window. Tabbed groups are built
+with `HL.Group:add` on Hyprland 0.56 and later, and on an off-screen scratch
+workspace on 0.55.
+
+Set `HYPRDROVER_LEGACY_RESTORE=1` to use the previous step-by-step restore,
+which is also what hyprlang configs use.
+
+The script is tested against a small model of the Hyprland API:
+
+```bash
+pip install lupa && python3 tests/restore_lua.py
+```
+
 ### Install
 
 To install the binary to your local bin directory (`~/.local/bin`):

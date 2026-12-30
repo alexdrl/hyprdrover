@@ -1,3 +1,4 @@
+mod lua;
 pub mod position;
 
 use crate::ipc::{self, HyprClient, HyprWorkspaceRef, SessionSnapshot};
@@ -18,6 +19,18 @@ use std::time::{Duration, Instant};
 /// Phases 1 and 2 also record a map from each saved window's address to the
 /// real address it ended up as, which phase 3 needs to drive grouping.
 pub fn restore_session(snapshot: &SessionSnapshot) -> Result<(), Box<dyn Error>> {
+    // Lua config manager: do the whole restore in one in-compositor pass. The
+    // phases below remain as the path for hyprlang configs, and as a fallback.
+    if ipc::lua_engine_available() && std::env::var_os("HYPRDROVER_LEGACY_RESTORE").is_none() {
+        match lua::restore_session(snapshot) {
+            Ok(()) => return Ok(()),
+            Err(e) => eprintln!(
+                "⚠️ Single-pass restore unavailable ({}); using the step-by-step restore",
+                e
+            ),
+        }
+    }
+
     let current_state = ipc::capture_state()?;
     let mut available_clients = current_state.clients;
 
