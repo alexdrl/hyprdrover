@@ -211,6 +211,32 @@ pub fn capture_state() -> Result<SessionSnapshot, Box<dyn Error>> {
     })
 }
 
+// --- Lua evaluation ---
+
+/// Whether Hyprland runs the Lua config manager (see `lua_parser`).
+pub fn lua_engine_available() -> bool {
+    lua_parser()
+}
+
+/// Evaluate a Lua chunk inside Hyprland (`hyprctl eval`).
+///
+/// The whole chunk runs within one compositor event. Hyprland answers `ok`, or
+/// the error raised by the chunk; that text is returned as the error.
+pub fn eval(code: &str) -> Result<(), String> {
+    let output = Command::new("hyprctl")
+        .arg("eval")
+        .arg(code)
+        .output()
+        .map_err(|e| format!("could not run hyprctl: {}", e))?;
+    let stdout = String::from_utf8_lossy(&output.stdout);
+    let reply = stdout.trim();
+    if output.status.success() && reply == "ok" {
+        return Ok(());
+    }
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    Err(format!("{}{}", reply, stderr.trim()))
+}
+
 // --- Dispatch Commands (Actions) ---
 
 /// Cached detection of the `hyprland-lua` plugin parser.
@@ -272,13 +298,16 @@ pub fn dispatch(command: &str) -> Result<(), Box<dyn Error>> {
     dispatch_arg(command)
 }
 
-/// Move a specific window to a workspace.
+/// Move a specific window to a workspace without following it.
 /// `target` is a workspace selector: a numeric id (e.g. "3") or a name
 /// (e.g. "special:magic" for special workspaces).
+///
+/// Under the Lua parser `follow` has to be `false` explicitly: without it the
+/// move is not silent and the visible workspace jumps to the target.
 pub fn move_window_to_workspace_target(address: &str, target: &str) -> Result<(), Box<dyn Error>> {
     let arg = if lua_parser() {
         format!(
-            "hl.dsp.window.move({{ workspace = {}, window = \"address:{}\" }})",
+            "hl.dsp.window.move({{ workspace = {}, follow = false, window = \"address:{}\" }})",
             lua_workspace(target),
             address
         )
