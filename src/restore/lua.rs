@@ -6,8 +6,8 @@
 //! applies it within a single event: nothing in between is rendered, the focus
 //! and the visible workspace never change, and there is nothing to wait for.
 //!
-//! Windows that have to be launched are started with exec rules, so cooperative
-//! apps open directly on their workspace, and are then picked up from the
+//! Windows that have to be launched are started with exec rules, so most apps
+//! open directly on their workspace, and are then picked up from the
 //! `openwindow` event of the event socket instead of a polling loop.
 
 use super::{launched_window_matches, plan_groups, resolve_launch, workspace_label};
@@ -265,46 +265,36 @@ fn build_restore_script(
 }
 
 /// Render the script that starts every missing window.
+///
+/// The rules go in the `[...]` prefix of the command and not in the second
+/// argument of `exec_cmd`. Hyprland matches the rules of that argument by PID
+/// only, and the shell starts the app with a different PID. The rules of the
+/// prefix use a token in the environment, which the child processes inherit.
 fn build_launch_script(missing: &[&HyprClient]) -> String {
-    let mut s = String::from("local errs = {}\nlocal L = {\n");
+    let mut s = String::from("local errs = {}\nfor _, cmd in ipairs({\n");
     for saved in missing {
         let target = if saved.workspace.id < 0 {
             saved.workspace.name.clone()
         } else {
             saved.workspace.id.to_string()
         };
-        let _ = writeln!(
-            s,
-            "  {{ cmd = {}, ws = {}, fl = {}, x = {}, y = {}, w = {}, h = {} }},",
-            lua_string(&resolve_launch(saved).join(" ")),
-            lua_string(&format!("{} silent", target)),
-            saved.floating,
-            saved.at[0],
-            saved.at[1],
-            saved.size[0],
-            saved.size[1],
-        );
+        // "barred": auto_group must not add the new window to the focused group.
+        let mut rules = format!("workspace {} silent; group barred", target);
+        if saved.floating {
+            let _ = write!(
+                rules,
+                "; float; move {} {}; size {} {}",
+                saved.at[0], saved.at[1], saved.size[0], saved.size[1]
+            );
+        }
+        let command = format!("[{}] {}", rules, resolve_launch(saved).join(" "));
+        let _ = writeln!(s, "  {},", lua_string(&command));
     }
     s.push_str(
-        r#"}
-local function start(cmd, rules)
-    local ok, r = pcall(function() return hl.dispatch(hl.dsp.exec_cmd(cmd, rules)) end)
-    return ok and not (type(r) == "table" and r.ok == false), r
-end
-for _, l in ipairs(L) do
-    -- "barred": don't let auto_group pull the new window into the focused group.
-    local rules = { workspace = l.ws, group = "barred" }
-    if l.fl then
-        rules.float = true
-        rules.move = { l.x, l.y }
-        rules.size = { l.w, l.h }
-    end
-    if not start(l.cmd, rules) then
-        -- Rules rejected by this Hyprland build: launch plain, placement fixes it.
-        local ok, r = start(l.cmd, nil)
-        if not ok then
-            errs[#errs + 1] = l.cmd .. ": " .. tostring(type(r) == "table" and r.error or r)
-        end
+        r#"}) do
+    local ok, r = pcall(function() return hl.dispatch(hl.dsp.exec_cmd(cmd)) end)
+    if not ok or (type(r) == "table" and r.ok == false) then
+        errs[#errs + 1] = cmd .. ": " .. tostring(type(r) == "table" and r.error or r)
     end
 end
 if #errs > 0 then
@@ -437,8 +427,8 @@ mod tests {
         let special = client("0xb", "spotify", -98, "special:magic");
         let script = build_launch_script(&[&floating, &special]);
         assert!(script.contains(
-            "{ cmd = \"kitty\", ws = \"2 silent\", fl = true, x = 10, y = 20, w = 300, h = 400 },"
+            "\"[workspace 2 silent; group barred; float; move 10 20; size 300 400] kitty\","
         ));
-        assert!(script.contains("ws = \"special:magic silent\""));
+        assert!(script.contains("\"[workspace special:magic silent; group barred] spotify\","));
     }
 }

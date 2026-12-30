@@ -67,10 +67,20 @@ local function toggle_group(a)
     end)
 end
 
+-- Take a window out of its group. `window.move({ out_of_group = true })` is not
+-- used: it focuses the window and so changes the visible workspace. Hyprland
+-- 0.55 has no `HL.Group:remove`, so there the whole group is dissolved.
 local function leave_group(a)
-    return run(function()
-        return hl.dsp.window.move({ out_of_group = true, window = sel(a) })
-    end)
+    local w = win(a)
+    local g = w and w.group
+    if g and g.remove ~= nil then
+        local ok, e = pcall(function() g:remove(w) end)
+        if not ok then
+            note(e)
+        end
+        return ok
+    end
+    return toggle_group(a)
 end
 
 -- True when the live group of `lead` is exactly `set` (no more, no fewer).
@@ -221,14 +231,17 @@ for _, t in ipairs(D.wins) do
             w = win(t.a)
         end
         if w and t.fl then
-            if w.at.x ~= t.x or w.at.y ~= t.y then
-                run(function()
-                    return hl.dsp.window.move({ x = t.x, y = t.y, window = sel(t.a) })
-                end)
-            end
+            -- Resize first: a resize keeps the center of the window, so it
+            -- also changes the position.
             if w.size.x ~= t.w or w.size.y ~= t.h then
                 run(function()
                     return hl.dsp.window.resize({ x = t.w, y = t.h, window = sel(t.a) })
+                end)
+                w = win(t.a)
+            end
+            if w and (w.at.x ~= t.x or w.at.y ~= t.y) then
+                run(function()
+                    return hl.dsp.window.move({ x = t.x, y = t.y, window = sel(t.a) })
                 end)
             end
         end

@@ -123,7 +123,10 @@ def member_taken_from_another_group(direct):
     run(direct,
         'M.add("a", 1) M.add("b", 2) M.add("y", 2) M.add("z", 2) M.group({ "b", "y", "z" })',
         plan([win("a", 1, g=True), win("b", 1, g=True)], groups=[["a", "b"]]),
-        {"a": "1|false|a,b", "b": "1|false|a,b", "y": "2|false|y,z", "z": "2|false|y,z"})
+        # 0.55 cannot take one window out of a group without focusing it, so
+        # the group it came from is dissolved.
+        {"a": "1|false|a,b", "b": "1|false|a,b",
+         "y": "2|false|y,z" if direct else "2|false|", "z": "2|false|y,z" if direct else "2|false|"})
 
 
 @case
@@ -131,7 +134,7 @@ def standalone_window_leaves_a_group_before_moving(direct):
     run(direct,
         'M.add("a", 1) M.add("b", 1) M.group({ "a", "b" })',
         plan([win("a", 3)]),
-        {"a": "3|false|", "b": "1|false|b"})
+        {"a": "3|false|", "b": "1|false|b" if direct else "1|false|"})
 
 
 @case
