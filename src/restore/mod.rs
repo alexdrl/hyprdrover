@@ -1,121 +1,201 @@
+mod lua;
 pub mod position;
 
-use crate::ipc::{self, SessionSnapshot};
-use std::error::Error;
+use crate::ipc::{self, HyprClient, HyprWorkspaceRef, SessionSnapshot};
 use std::collections::{HashMap, HashSet};
+use std::error::Error;
+use std::thread;
 use std::time::{Duration, Instant};
 
-/// Orchestrates the restoration of a session
+/// Orchestrates the restoration of a session in three phases:
+///
+/// 1. **Reconcile**: match every saved window against the windows that are
+///    *already running* and move those to their saved workspace/position.
+/// 2. **Launch**: spawn the saved windows that had no running match, then a
+///    single global poll positions them as they appear.
+/// 3. **Regroup**: rebuild every tabbed window group, whether its members were
+///    already open or freshly launched.
+///
+/// Phases 1 and 2 also record a map from each saved window's address to the
+/// real address it ended up as, which phase 3 needs to drive grouping.
 pub fn restore_session(snapshot: &SessionSnapshot) -> Result<(), Box<dyn Error>> {
-    // 1. Get current state
+    // Lua config manager: do the whole restore in one in-compositor pass. The
+    // phases below remain as the path for hyprlang configs, and as a fallback.
+    if ipc::lua_engine_available() && std::env::var_os("HYPRDROVER_LEGACY_RESTORE").is_none() {
+        match lua::restore_session(snapshot) {
+            Ok(()) => return Ok(()),
+            Err(e) => eprintln!(
+                "⚠️ Single-pass restore unavailable ({}); using the step-by-step restore",
+                e
+            ),
+        }
+    }
+
     let current_state = ipc::capture_state()?;
     let mut available_clients = current_state.clients;
 
-    // Baseline addresses to identify newly spawned windows after launching
     let baseline_addresses: HashSet<String> = available_clients
         .iter()
         .map(|c| c.address.clone())
         .collect();
 
-    // Preserve the currently active workspace so restore doesn't leave you elsewhere.
-    // This reflects the workspace on the currently focused monitor (where you ran the command).
-    let original_workspace_id = ipc::get_active_workspace()
-        .map(|ws| ws.id)
-        .unwrap_or(1);
+    let original_workspace_id = ipc::get_active_workspace().map(|ws| ws.id).unwrap_or(1);
 
-    // Track restored windows to avoid double-matching later
-    let mut restored_addresses: HashSet<String> = HashSet::new();
+    // saved (old) address -> current real address of the restored window.
+    let mut addr_map: HashMap<String, String> = HashMap::new();
 
-    // 2. Restore per-workspace to allow deterministic tiling order reconstruction.
-    let mut by_workspace: HashMap<i32, Vec<ipc::HyprClient>> = HashMap::new();
-    for client in &snapshot.clients {
-        by_workspace
-            .entry(client.workspace.id)
-            .or_default()
-            .push(client.clone());
-    }
-
-    let mut workspace_ids: Vec<i32> = by_workspace.keys().copied().collect();
-    workspace_ids.sort_unstable();
-
-    for workspace_id in workspace_ids {
-        let Some(saved_clients) = by_workspace.get(&workspace_id) else {
-            continue;
-        };
-
-        // Move focus to the workspace we're restoring (best effort).
-        let _ = ipc::dispatch(&format!("workspace {}", workspace_id));
-
-        // Partition: tiling windows first (tree restore), floating/pinned after.
-        let mut tiled: Vec<ipc::HyprClient> = Vec::new();
-        let mut floating_or_pinned: Vec<ipc::HyprClient> = Vec::new();
-        for c in saved_clients {
-            if c.pinned || c.floating {
-                floating_or_pinned.push(c.clone());
-            } else {
-                tiled.push(c.clone());
-            }
-        }
-
-        if tiled.len() == 1 {
-            // Single tiled window: just ensure it exists and is moved.
-            let saved = &tiled[0];
-            let _ = ensure_restored(
-                saved,
-                &mut available_clients,
-                &baseline_addresses,
-                &mut restored_addresses,
-                Duration::from_secs(10),
+    // ---- PHASE 1: reconcile already-open windows ----
+    println!("Phase 1: relocating already-open windows...");
+    let mut missing: Vec<&HyprClient> = Vec::new();
+    for saved in &snapshot.clients {
+        if let Some(index) = best_match(&available_clients, saved) {
+            let current = available_clients.remove(index);
+            println!(
+                "   ↪ Moving {} → {}",
+                current.class,
+                workspace_label(&saved.workspace)
             );
-        } else if tiled.len() > 1 {
-            // Build a balanced split tree from saved geometry and replay it using dwindle preselect.
-            let rects: Vec<Rect> = tiled.iter().map(Rect::from_client).collect();
-            let indices: Vec<usize> = (0..tiled.len()).collect();
-            let tree = build_split_tree(&rects, &indices);
-            if let Err(e) = restore_split_tree(
-                &tree,
-                workspace_id,
-                &tiled,
-                &mut available_clients,
-                &baseline_addresses,
-                &mut restored_addresses,
-                Duration::from_secs(10),
-            ) {
-                eprintln!(
-                    "   ⚠️ Failed to restore tiling order for workspace {}: {}",
-                    workspace_id, e
-                );
-                // Best-effort fallback: restore remaining tiled windows without ordering.
-                for saved in &tiled {
-                    let _ = ensure_restored(
-                        saved,
-                        &mut available_clients,
-                        &baseline_addresses,
-                        &mut restored_addresses,
-                        Duration::from_secs(10),
-                    );
-                }
-            }
-        }
-
-        // Restore floating/pinned windows (pixel placement if floating).
-        for saved in &floating_or_pinned {
-            let _ = ensure_restored(
-                saved,
-                &mut available_clients,
-                &baseline_addresses,
-                &mut restored_addresses,
-                Duration::from_secs(10),
-            );
+            position::restore_window_position(&current, saved)?;
+            addr_map.insert(saved.address.clone(), current.address);
+        } else {
+            missing.push(saved);
         }
     }
 
-    // 3. Return to the original workspace (best effort).
-    let _ = ipc::dispatch(&format!("workspace {}", original_workspace_id));
+    // ---- PHASE 2: launch the windows that aren't running ----
+    if missing.is_empty() {
+        println!("Phase 2: nothing to launch — every saved window was already open.");
+    } else {
+        println!("Phase 2: launching {} missing window(s)...", missing.len());
+        for saved in &missing {
+            launch_app(saved);
+        }
+        position_launched(
+            &missing,
+            &baseline_addresses,
+            &mut addr_map,
+            Duration::from_secs(15),
+        )?;
+    }
+
+    // ---- PHASE 3: rebuild tabbed window groups ----
+    restore_groups(snapshot, &addr_map);
+
+    // Return to the workspace we started on (best effort).
+    let _ = ipc::focus_workspace(original_workspace_id);
 
     Ok(())
 }
 
+/// Human-readable label for a workspace (uses the name for special workspaces).
+fn workspace_label(ws: &HyprWorkspaceRef) -> String {
+    if ws.id < 0 {
+        format!("workspace {}", ws.name)
+    } else {
+        format!("workspace {}", ws.id)
+    }
+}
+
+/// The target string accepted by `movetoworkspacesilent` / `[workspace ...]`.
+/// Special workspaces (negative id) must be addressed by name, e.g. `special:magic`.
+fn workspace_target(ws: &HyprWorkspaceRef) -> String {
+    if ws.id < 0 {
+        ws.name.clone()
+    } else {
+        ws.id.to_string()
+    }
+}
+
+/// Best command line to relaunch a saved window.
+///
+/// Order of preference:
+/// 1. Chromium/Edge PWAs: reconstruct `--profile-directory=<p> --app-id=<id>`
+///    from the app id encoded in the window class. The captured cmdline only
+///    holds the base browser binary, so without this a PWA reopens as a plain
+///    browser window.
+/// 2. The captured argv (`command`), required for Electron apps & normal apps.
+/// 3. The kernel exe path.
+/// 4. A class-based heuristic as a last resort.
+fn resolve_launch(saved: &HyprClient) -> Vec<String> {
+    if let Some((app_id, profile)) = parse_pwa_class(&saved.class) {
+        if let Some(base) = browser_binary(saved) {
+            return vec![
+                base,
+                format!("--profile-directory={}", profile),
+                format!("--app-id={}", app_id),
+            ];
+        }
+    }
+    // Flatpak apps: their captured command/exe_path point inside the sandbox and
+    // aren't runnable from the host — launch via `flatpak run <app-id>`.
+    if let Some(app_id) = &saved.flatpak {
+        if !app_id.is_empty() {
+            return vec!["flatpak".to_string(), "run".to_string(), app_id.clone()];
+        }
+    }
+    if let Some(cmd) = &saved.command {
+        if !cmd.is_empty() {
+            return cmd.clone();
+        }
+    }
+    if let Some(path) = &saved.exe_path {
+        if !path.is_empty() {
+            return vec![path.clone()];
+        }
+    }
+    let raw_name = if !saved.initial_class.is_empty() {
+        &saved.initial_class
+    } else {
+        &saved.class
+    };
+    vec![resolve_command(raw_name)]
+}
+
+/// Parse a Chromium/Edge PWA window class into `(app_id, profile_directory)`.
+///
+/// PWAs get a class like `msedge-<app_id>-<profile>` (e.g.
+/// `msedge-kldaona...-Default`). Under XWayland the browser sets the class
+/// with an extra underscore: `msedge-_<app_id>-<profile>`. Both forms are
+/// accepted. The app id is the 32-char Chromium id (a–p), which is exactly
+/// what `--app-id=` expects. Returns `None` for non-PWA classes.
+fn parse_pwa_class(class: &str) -> Option<(String, String)> {
+    let (_, after) = class.split_once('-')?; // "[_]<app_id>-<profile>"
+    let after = after.strip_prefix('_').unwrap_or(after);
+    let (app_id, profile) = after.split_once('-')?;
+    let is_chromium_app_id =
+        app_id.len() == 32 && app_id.bytes().all(|b| (b'a'..=b'p').contains(&b));
+    if is_chromium_app_id && !profile.is_empty() {
+        Some((app_id.to_string(), profile.to_string()))
+    } else {
+        None
+    }
+}
+
+/// Key used to compare window classes. Lowercase; for a Chromium/Edge PWA the
+/// key is `pwa:<app_id>:<profile>`, so the Wayland form (`msedge-<id>-Default`)
+/// and the XWayland form (`msedge-_<id>-Default`) of the same app match.
+fn class_key(class: &str) -> String {
+    match parse_pwa_class(class) {
+        Some((app_id, profile)) => format!("pwa:{}:{}", app_id, profile),
+        None => class.to_lowercase(),
+    }
+}
+
+/// The browser binary to relaunch a PWA with: the captured argv[0], else the
+/// kernel exe path.
+///
+/// Sessions saved before the cmdline fix can hold the whole Chromium command
+/// line as one element; only its first token is the binary.
+fn browser_binary(saved: &HyprClient) -> Option<String> {
+    if let Some(first) = saved.command.as_ref().and_then(|c| c.first()) {
+        if let Some(bin) = first.split_whitespace().next() {
+            return Some(bin.to_string());
+        }
+    }
+    saved.exe_path.as_ref().filter(|p| !p.is_empty()).cloned()
+}
+
+/// Class-based command heuristic, used only when no real command is recorded.
 fn resolve_command(class: &str) -> String {
     let lower = class.to_lowercase();
     match lower.as_str() {
@@ -127,264 +207,471 @@ fn resolve_command(class: &str) -> String {
     }
 }
 
-fn launched_window_matches(current: &ipc::HyprClient, saved: &ipc::HyprClient) -> bool {
+/// Fire-and-forget launch of a missing window onto its saved workspace.
+fn launch_app(saved: &HyprClient) {
+    let argv = resolve_launch(saved);
+    let cmd_str = argv.join(" ");
+    println!("   ⤷ Launching: {}", cmd_str);
+
+    let _ = std::process::Command::new("notify-send")
+        .arg("Restoring Session")
+        .arg(format!("Launching {}...", saved.class))
+        .spawn();
+
+    let _ = ipc::exec_on_workspace(&cmd_str, &workspace_target(&saved.workspace));
+}
+
+/// Single global poll loop: as launched windows appear, match each against a
+/// still-pending saved window, position it, and record the saved→current
+/// address mapping. Each new window is matched at most once.
+fn position_launched(
+    missing: &[&HyprClient],
+    baseline_addresses: &HashSet<String>,
+    addr_map: &mut HashMap<String, String>,
+    timeout: Duration,
+) -> Result<(), Box<dyn Error>> {
+    let mut pending: Vec<&HyprClient> = missing.to_vec();
+    let mut used: HashSet<String> = addr_map.values().cloned().collect();
+    let poll_interval = Duration::from_millis(250);
+    let start = Instant::now();
+
+    while !pending.is_empty() && start.elapsed() < timeout {
+        let state = ipc::capture_state()?;
+        for client in &state.clients {
+            if baseline_addresses.contains(&client.address) || used.contains(&client.address) {
+                continue;
+            }
+            if let Some(pos) = pending
+                .iter()
+                .position(|saved| class_matches(client, saved))
+                .or_else(|| {
+                    pending
+                        .iter()
+                        .position(|saved| launched_window_matches(client, saved))
+                })
+            {
+                let saved = pending.remove(pos);
+                println!("   ✓ Positioned {}", client.class);
+                position::restore_window_position(client, saved)?;
+                addr_map.insert(saved.address.clone(), client.address.clone());
+                used.insert(client.address.clone());
+            }
+        }
+        if pending.is_empty() {
+            break;
+        }
+        thread::sleep(poll_interval);
+    }
+
+    for saved in &pending {
+        eprintln!(
+            "   ⚠️ Gave up waiting for {} to appear (it may still open later)",
+            saved.class
+        );
+    }
+
+    Ok(())
+}
+
+// ---- Phase 3: window groups ----
+
+/// Detect every tabbed group in the snapshot. A group is the set of windows
+/// sharing the same `grouped` member list; members are returned in tab order.
+fn plan_groups(clients: &[HyprClient]) -> Vec<Vec<&HyprClient>> {
+    let by_addr: HashMap<&str, &HyprClient> =
+        clients.iter().map(|c| (c.address.as_str(), c)).collect();
+
+    let mut seen: HashSet<String> = HashSet::new();
+    let mut groups: Vec<Vec<&HyprClient>> = Vec::new();
+
+    for client in clients {
+        if client.grouped.len() < 2 {
+            continue;
+        }
+        let mut key_parts = client.grouped.clone();
+        key_parts.sort();
+        let key = key_parts.join(",");
+        if !seen.insert(key) {
+            continue;
+        }
+        let members: Vec<&HyprClient> = client
+            .grouped
+            .iter()
+            .filter_map(|addr| by_addr.get(addr.as_str()).copied())
+            .collect();
+        if members.len() >= 2 {
+            groups.push(members);
+        }
+    }
+    groups
+}
+
+/// Rebuild every saved group from the windows that now exist. Uses
+/// `group:group_on_movetoworkspace` so that even already-open windows can be
+/// merged into a group (the lua build has no `moveintogroup`). The option is
+/// enabled for the duration and restored afterwards.
+fn restore_groups(snapshot: &SessionSnapshot, addr_map: &HashMap<String, String>) {
+    let groups = plan_groups(&snapshot.clients);
+    if groups.is_empty() {
+        return;
+    }
+
+    println!("Phase 3: rebuilding {} window group(s)...", groups.len());
+
+    let previous = ipc::get_group_on_movetoworkspace();
+    if let Err(e) = ipc::set_group_on_movetoworkspace(true) {
+        eprintln!(
+            "   ⚠️ Could not enable group_on_movetoworkspace ({}); skipping groups",
+            e
+        );
+        return;
+    }
+
+    // Temp workspaces used to assemble groups away from their destination so
+    // multiple groups headed for the same (special) workspace don't merge.
+    let mut temp_ws = 90111;
+    for group in &groups {
+        let members: Vec<String> = group
+            .iter()
+            .filter_map(|c| addr_map.get(&c.address).cloned())
+            .collect();
+        let label = group[0].class.clone();
+        if members.len() < 2 {
+            eprintln!(
+                "   ⚠️ Group ({}) has fewer than 2 live members; skipping",
+                label
+            );
+            continue;
+        }
+        let dest = workspace_target(&group[0].workspace);
+
+        // Leave already-correct groups untouched: if the live windows already
+        // form exactly this group, don't dissolve and rebuild it.
+        if let Some(current_ws) = existing_group_ws(&members) {
+            if current_ws == dest {
+                println!(
+                    "   = Group ({}) already intact on {}; leaving as-is",
+                    label,
+                    workspace_label(&group[0].workspace)
+                );
+                continue;
+            }
+            // Intact but on the wrong workspace: relocate the whole group
+            // (moving one tab drags all of it) without dissolving it. OFF so it
+            // doesn't merge into another group already at the destination.
+            println!(
+                "   ↪ Group ({}) intact; moving to {}",
+                label,
+                workspace_label(&group[0].workspace)
+            );
+            let _ = ipc::set_group_on_movetoworkspace(false);
+            let _ = ipc::focus_window(&members[0]);
+            let _ = ipc::move_window_to_workspace_target(&members[0], &dest);
+            thread::sleep(Duration::from_millis(300));
+            let _ = ipc::set_group_on_movetoworkspace(true);
+            continue;
+        }
+
+        println!(
+            "   ⊞ Grouping {} window(s) ({}) on {}",
+            members.len(),
+            label,
+            workspace_label(&group[0].workspace)
+        );
+        if let Err(e) = rebuild_group(&members, temp_ws, &dest) {
+            eprintln!("   ⚠️ Failed to rebuild group ({}): {}", label, e);
+        }
+        temp_ws += 2;
+    }
+
+    let _ = ipc::set_group_on_movetoworkspace(previous);
+}
+
+/// Assemble one group in a clean temp workspace, then move it whole to its
+/// destination. Each step polls Hyprland's state instead of sleeping blindly.
+fn rebuild_group(members: &[String], temp_ws: i32, dest: &str) -> Result<(), Box<dyn Error>> {
+    let staging = (temp_ws + 1).to_string();
+    let temp = temp_ws.to_string();
+    let lead = &members[0];
+
+    // 1. Move the leader to the temp workspace, dissolve any prior group, and
+    //    make it a fresh group of one.
+    ipc::move_window_to_workspace_target(lead, &temp)?;
+    wait_until(
+        || client_ws(lead).as_deref() == Some(&temp),
+        Duration::from_secs(3),
+    );
+    dissolve_group(lead)?;
+    ipc::focus_window(lead)?;
+    if grouped_count(lead) == 0 {
+        ipc::toggle_group()?;
+        wait_until(|| grouped_count(lead) >= 1, Duration::from_secs(2));
+    }
+
+    // 2. Bring each remaining member into the group via a staging hop so the
+    //    move actually crosses workspaces (which is what triggers the merge).
+    for member in &members[1..] {
+        dissolve_group(member)?;
+        ipc::move_window_to_workspace_target(member, &staging)?;
+        wait_until(
+            || client_ws(member).as_deref() == Some(&staging),
+            Duration::from_secs(3),
+        );
+        ipc::focus_window(lead)?; // group is the active window in temp
+        let before = grouped_count(lead);
+        ipc::move_window_to_workspace_target(member, &temp)?;
+        wait_until(|| grouped_count(lead) > before, Duration::from_secs(3));
+    }
+
+    // 3. Move the whole group to its destination WITHOUT merging into any group
+    //    already there (so two groups can share one special workspace).
+    ipc::set_group_on_movetoworkspace(false)?;
+    ipc::focus_window(lead)?;
+    ipc::move_window_to_workspace_target(lead, dest)?;
+    thread::sleep(Duration::from_millis(300));
+    ipc::set_group_on_movetoworkspace(true)?; // re-enable for the next group
+
+    Ok(())
+}
+
+/// Dissolve the group a window currently belongs to, if any (leaves all its
+/// former members as standalone windows).
+fn dissolve_group(address: &str) -> Result<(), Box<dyn Error>> {
+    if grouped_count(address) > 1 {
+        ipc::focus_window(address)?;
+        ipc::toggle_group()?;
+        wait_until(|| grouped_count(address) <= 1, Duration::from_secs(2));
+    }
+    Ok(())
+}
+
+/// If the live windows for `members` already form *exactly* this group (same
+/// member set, no more, no fewer), returns the workspace target they're on;
+/// otherwise `None`. Used to skip rebuilding groups that are already correct.
+fn existing_group_ws(members: &[String]) -> Option<String> {
+    let state = ipc::capture_state().ok()?;
+    let target: HashSet<&str> = members.iter().map(|s| s.as_str()).collect();
+    let lead = state.clients.iter().find(|c| c.address == members[0])?;
+    let current: HashSet<&str> = lead.grouped.iter().map(|s| s.as_str()).collect();
+    if current == target {
+        Some(workspace_target(&lead.workspace))
+    } else {
+        None
+    }
+}
+
+/// Number of windows in the group the given address belongs to (0 if ungrouped).
+fn grouped_count(address: &str) -> usize {
+    ipc::capture_state()
+        .ok()
+        .and_then(|s| {
+            s.clients
+                .into_iter()
+                .find(|c| c.address == address)
+                .map(|c| c.grouped.len())
+        })
+        .unwrap_or(0)
+}
+
+/// The workspace target string the given window is currently on, if found.
+fn client_ws(address: &str) -> Option<String> {
+    ipc::capture_state().ok().and_then(|s| {
+        s.clients
+            .into_iter()
+            .find(|c| c.address == address)
+            .map(|c| workspace_target(&c.workspace))
+    })
+}
+
+/// Poll `cond` until it holds or the timeout elapses.
+fn wait_until<F: Fn() -> bool>(cond: F, timeout: Duration) {
+    let start = Instant::now();
+    while start.elapsed() < timeout {
+        if cond() {
+            return;
+        }
+        thread::sleep(Duration::from_millis(150));
+    }
+}
+
+fn launched_window_matches(current: &HyprClient, saved: &HyprClient) -> bool {
+    class_matches(current, saved) || command_matches(current, saved)
+}
+
+/// Index of the live window that best matches `saved`: a class match first,
+/// else a command match. The class match comes first so that a command match
+/// cannot take a window that another saved entry matches by class.
+fn best_match(clients: &[HyprClient], saved: &HyprClient) -> Option<usize> {
+    clients
+        .iter()
+        .position(|c| class_matches(c, saved))
+        .or_else(|| clients.iter().position(|c| command_matches(c, saved)))
+}
+
+fn class_matches(current: &HyprClient, saved: &HyprClient) -> bool {
     if let (Some(current_path), Some(saved_path)) = (&current.exe_path, &saved.exe_path) {
         if current_path == saved_path {
             return true;
         }
     }
 
-    let saved_class = saved.class.to_lowercase();
-    let saved_initial_class = saved.initial_class.to_lowercase();
-    let current_class = current.class.to_lowercase();
-    let current_initial_class = current.initial_class.to_lowercase();
+    let saved_class = class_key(&saved.class);
+    let saved_initial_class = class_key(&saved.initial_class);
+    let current_class = class_key(&current.class);
+    let current_initial_class = class_key(&current.initial_class);
 
     (!saved_class.is_empty()
         && (current_class == saved_class || current_initial_class == saved_class))
         || (!saved_initial_class.is_empty()
-            && (current_class == saved_initial_class || current_initial_class == saved_initial_class))
+            && (current_class == saved_initial_class
+                || current_initial_class == saved_initial_class))
 }
 
-#[derive(Debug, Clone, Copy)]
-enum SplitAxis {
-    X,
-    Y,
+/// Match on the full captured argv. An app can change its window class between
+/// versions (VS Code went from `code` to `com.microsoft.VSCode`), but its
+/// command stays the same. PWAs are excluded: all the PWAs of one browser
+/// share the browser process, and so they share one command.
+fn command_matches(current: &HyprClient, saved: &HyprClient) -> bool {
+    if parse_pwa_class(&current.class).is_some() || parse_pwa_class(&saved.class).is_some() {
+        return false;
+    }
+    match (&current.command, &saved.command) {
+        (Some(current_cmd), Some(saved_cmd)) => !saved_cmd.is_empty() && current_cmd == saved_cmd,
+        _ => false,
+    }
 }
 
-#[derive(Debug, Clone)]
-enum SplitTree {
-    Leaf(usize),
-    Node {
-        axis: SplitAxis,
-        first: Box<SplitTree>,
-        second: Box<SplitTree>,
-    },
-}
+#[cfg(test)]
+mod tests {
+    use super::*;
 
-#[derive(Debug, Clone, Copy)]
-struct Rect {
-    x: i32,
-    y: i32,
-    w: i32,
-    h: i32,
-}
+    const APP: &str = "kldaonaeondlgcjdncdbnamchihmoalb";
 
-impl Rect {
-    fn from_client(c: &ipc::HyprClient) -> Self {
-        Self {
-            x: c.at[0],
-            y: c.at[1],
-            w: c.size[0],
-            h: c.size[1],
+    fn client(class: &str, command: Option<Vec<&str>>) -> HyprClient {
+        HyprClient {
+            address: "0x1".into(),
+            at: [0, 0],
+            size: [1, 1],
+            workspace: HyprWorkspaceRef {
+                id: 1,
+                name: "1".into(),
+            },
+            class: class.into(),
+            title: String::new(),
+            initial_class: class.into(),
+            initial_title: String::new(),
+            floating: false,
+            pinned: false,
+            monitor: 0,
+            fullscreen: 0,
+            xwayland: false,
+            pid: 1,
+            command: command.map(|c| c.into_iter().map(str::to_owned).collect()),
+            exe_path: None,
+            grouped: vec![],
+            flatpak: None,
         }
     }
 
-    fn center_x(&self) -> f32 {
-        self.x as f32 + (self.w as f32 / 2.0)
-    }
-
-    fn center_y(&self) -> f32 {
-        self.y as f32 + (self.h as f32 / 2.0)
-    }
-}
-
-fn build_split_tree(rects: &[Rect], indices: &[usize]) -> SplitTree {
-    if indices.len() == 1 {
-        return SplitTree::Leaf(indices[0]);
-    }
-
-    let mut min_cx = f32::INFINITY;
-    let mut max_cx = f32::NEG_INFINITY;
-    let mut min_cy = f32::INFINITY;
-    let mut max_cy = f32::NEG_INFINITY;
-    for &idx in indices {
-        let r = &rects[idx];
-        let cx = r.center_x();
-        let cy = r.center_y();
-        min_cx = min_cx.min(cx);
-        max_cx = max_cx.max(cx);
-        min_cy = min_cy.min(cy);
-        max_cy = max_cy.max(cy);
-    }
-
-    let range_x = max_cx - min_cx;
-    let range_y = max_cy - min_cy;
-    let axis = if range_x >= range_y {
-        SplitAxis::X
-    } else {
-        SplitAxis::Y
-    };
-
-    let mut sorted = indices.to_vec();
-    match axis {
-        SplitAxis::X => sorted.sort_by(|&a, &b| rects[a].center_x().partial_cmp(&rects[b].center_x()).unwrap()),
-        SplitAxis::Y => sorted.sort_by(|&a, &b| rects[a].center_y().partial_cmp(&rects[b].center_y()).unwrap()),
-    }
-
-    let mid = sorted.len() / 2;
-    let (first, second) = sorted.split_at(mid);
-
-    // Guarantee non-empty groups (should hold for len >= 2)
-    if first.is_empty() {
-        return build_split_tree(rects, second);
-    }
-    if second.is_empty() {
-        return build_split_tree(rects, first);
-    }
-
-    SplitTree::Node {
-        axis,
-        first: Box::new(build_split_tree(rects, first)),
-        second: Box::new(build_split_tree(rects, second)),
-    }
-}
-
-fn restore_split_tree(
-    tree: &SplitTree,
-    workspace_id: i32,
-    saved_clients: &[ipc::HyprClient],
-    available_clients: &mut Vec<ipc::HyprClient>,
-    baseline_addresses: &HashSet<String>,
-    restored_addresses: &mut HashSet<String>,
-    launch_timeout: Duration,
-) -> Result<String, Box<dyn Error>> {
-    match tree {
-        SplitTree::Leaf(idx) => {
-            let saved = &saved_clients[*idx];
-            let current = ensure_restored(
-                saved,
-                available_clients,
-                baseline_addresses,
-                restored_addresses,
-                launch_timeout,
-            )?;
-            Ok(current.address)
-        }
-        SplitTree::Node { axis, first, second } => {
-            // Restore the first subtree; then use preselect to create the split and restore the second.
-            let pivot_addr = restore_split_tree(
-                first,
-                workspace_id,
-                saved_clients,
-                available_clients,
-                baseline_addresses,
-                restored_addresses,
-                launch_timeout,
-            )?;
-
-            // Focus pivot and preselect direction for the next window.
-            let _ = ipc::dispatch(&format!("focuswindow address:{}", pivot_addr));
-            let dir = match axis {
-                SplitAxis::X => "r",
-                SplitAxis::Y => "d",
-            };
-            // If user isn't on dwindle layout, this may fail; ignore and continue best-effort.
-            let _ = ipc::dispatch(&format!("layoutmsg preselect {}", dir));
-
-            let _second_addr = restore_split_tree(
-                second,
-                workspace_id,
-                saved_clients,
-                available_clients,
-                baseline_addresses,
-                restored_addresses,
-                launch_timeout,
-            )?;
-
-            Ok(pivot_addr)
-        }
-    }
-}
-
-fn ensure_restored(
-    saved_client: &ipc::HyprClient,
-    available_clients: &mut Vec<ipc::HyprClient>,
-    baseline_addresses: &HashSet<String>,
-    restored_addresses: &mut HashSet<String>,
-    timeout: Duration,
-) -> Result<ipc::HyprClient, Box<dyn Error>> {
-    // 1) Try to match an already-running client first.
-    if let Some(index) = available_clients
-        .iter()
-        .position(|c| launched_window_matches(c, saved_client))
-    {
-        let current_client = available_clients.remove(index);
-        println!(
-            "   Restoring window: {} ({})",
-            current_client.class, current_client.title
+    #[test]
+    fn pwa_class_wayland_form() {
+        assert_eq!(
+            parse_pwa_class(&format!("msedge-{}-Default", APP)),
+            Some((APP.to_string(), "Default".to_string()))
         );
-        position::restore_window_position(&current_client, saved_client)?;
-        restored_addresses.insert(current_client.address.clone());
-        return Ok(current_client);
     }
 
-    // 2) Launch missing app (target workspace is best-effort; we still explicitly move it).
-    println!("   ⚠️ Window missing: {}", saved_client.class);
-    let _ = std::process::Command::new("notify-send")
-        .arg("Restoring Session")
-        .arg(format!("Launching {}...", saved_client.class))
-        .spawn();
-
-    let command = if let Some(path) = &saved_client.exe_path {
-        path.clone()
-    } else {
-        let raw_name = if !saved_client.initial_class.is_empty() {
-            &saved_client.initial_class
-        } else {
-            &saved_client.class
-        };
-        resolve_command(raw_name)
-    };
-
-    println!("      -> Launching: {}", command);
-    let exec_arg = format!(
-        "[workspace {} silent] {}",
-        saved_client.workspace.id, command
-    );
-
-    let output = std::process::Command::new("hyprctl")
-        .arg("dispatch")
-        .arg("exec")
-        .arg(&exec_arg)
-        .output();
-
-    match output {
-        Ok(out) => {
-            if !out.status.success() {
-                return Err(format!(
-                    "Failed to launch {}: {}",
-                    command,
-                    String::from_utf8_lossy(&out.stderr)
-                )
-                .into());
-            }
-        }
-        Err(e) => return Err(format!("Failed to execute hyprctl: {}", e).into()),
+    #[test]
+    fn pwa_class_xwayland_form() {
+        assert_eq!(
+            parse_pwa_class(&format!("msedge-_{}-Default", APP)),
+            Some((APP.to_string(), "Default".to_string()))
+        );
     }
 
-    // 3) Poll until the newly spawned window appears.
-    let poll_interval = Duration::from_millis(250);
-    let start = Instant::now();
-
-    while start.elapsed() < timeout {
-        let new_state = ipc::capture_state()?;
-        if let Some(current_client) = new_state.clients.iter().find(|c| {
-            !baseline_addresses.contains(&c.address)
-                && !restored_addresses.contains(&c.address)
-                && launched_window_matches(c, saved_client)
-        }) {
-            println!("   Positioning launched window: {}", saved_client.class);
-            position::restore_window_position(current_client, saved_client)?;
-            restored_addresses.insert(current_client.address.clone());
-            return Ok(current_client.clone());
-        }
-
-        std::thread::sleep(poll_interval);
+    #[test]
+    fn pwa_class_rejects_plain_browser_and_others() {
+        assert_eq!(parse_pwa_class("msedge"), None);
+        assert_eq!(parse_pwa_class("org.telegram.desktop"), None);
+        assert_eq!(parse_pwa_class("com.mitchellh.ghostty"), None);
+        assert_eq!(parse_pwa_class(&format!("msedge-{}-", APP)), None);
     }
 
-    Err(format!(
-        "Could not find launched window for positioning (timed out): {}",
-        saved_client.class
-    )
-    .into())
+    #[test]
+    fn saved_xwayland_pwa_matches_live_wayland_pwa() {
+        let saved = client(&format!("msedge-_{}-Default", APP), None);
+        let live = client(&format!("msedge-{}-Default", APP), None);
+        assert!(launched_window_matches(&live, &saved));
+    }
+
+    #[test]
+    fn different_pwas_do_not_match() {
+        let saved = client(&format!("msedge-_{}-Default", APP), None);
+        let live = client("msedge-pkooggnaalmfkidjmlhoelhdllpphaga-Default", None);
+        assert!(!launched_window_matches(&live, &saved));
+    }
+
+    #[test]
+    fn pwa_launch_from_old_session_with_joined_cmdline() {
+        let saved = client(
+            &format!("msedge-_{}-Default", APP),
+            Some(vec![
+                "/opt/microsoft/msedge/msedge --profile-directory=Default --app-id=pkooggnaalmfkidjmlhoelhdllpphaga",
+            ]),
+        );
+        assert_eq!(resolve_launch(&saved)[0], "/opt/microsoft/msedge/msedge");
+        assert_eq!(resolve_launch(&saved).len(), 3);
+    }
+
+    #[test]
+    fn pwa_launch_uses_binary_only() {
+        let saved = client(
+            &format!("msedge-_{}-Default", APP),
+            Some(vec![
+                "/opt/microsoft/msedge/msedge",
+                "--profile-directory=Default",
+                "--app-id=pkooggnaalmfkidjmlhoelhdllpphaga",
+                "--app-url=https://outlook.office365.com/mail/",
+            ]),
+        );
+        assert_eq!(
+            resolve_launch(&saved),
+            vec![
+                "/opt/microsoft/msedge/msedge",
+                "--profile-directory=Default",
+                &format!("--app-id={}", APP),
+            ]
+        );
+    }
+    #[test]
+    fn renamed_class_matches_by_command() {
+        let saved = client("code", Some(vec!["/usr/share/code/code"]));
+        let live = client("com.microsoft.VSCode", Some(vec!["/usr/share/code/code"]));
+        assert!(launched_window_matches(&live, &saved));
+    }
+
+    #[test]
+    fn different_command_and_class_do_not_match() {
+        let saved = client("code", Some(vec!["/usr/share/code/code"]));
+        let live = client("spotify", Some(vec!["/app/extra/share/spotify/spotify"]));
+        assert!(!launched_window_matches(&live, &saved));
+    }
+
+    #[test]
+    fn pwa_does_not_match_browser_by_command() {
+        let saved = client("msedge", Some(vec!["/opt/microsoft/msedge/msedge"]));
+        let live = client(
+            &format!("msedge-{}-Default", APP),
+            Some(vec!["/opt/microsoft/msedge/msedge"]),
+        );
+        assert!(!launched_window_matches(&live, &saved));
+    }
+
+    #[test]
+    fn best_match_prefers_class_over_command() {
+        let saved = client("code", Some(vec!["/usr/bin/electron"]));
+        let other = client("obsidian", Some(vec!["/usr/bin/electron"]));
+        let code = client("code", Some(vec!["/usr/share/code/code"]));
+        assert_eq!(best_match(&[other, code], &saved), Some(1));
+    }
 }
